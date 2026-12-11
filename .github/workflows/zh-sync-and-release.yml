@@ -1,0 +1,222 @@
+name: Sync Upstream, Auto-Translate zh-CN & Build Image
+
+on:
+  schedule:
+    # Check upstream C2Tech-sys/proxion every 6 hours
+    - cron: '0 */6 * * *'
+  push:
+    branches: [main]
+    paths:
+      - 'apps/web/src/i18n/**'
+      - 'scripts/i18n/**'
+      - 'apps/web/src/main.tsx'
+      - 'Dockerfile'
+      - '.github/workflows/zh-sync-and-release.yml'
+  workflow_dispatch:
+    inputs:
+      force_build:
+        description: 'Force rebuild and push Docker image even if no upstream changes'
+        type: boolean
+        default: true
+      skip_sync:
+        description: 'Skip merging upstream/main (translate & build current branch only)'
+        type: boolean
+        default: false
+
+concurrency:
+  group: zh-sync-and-release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  packages: write
+  models: read
+
+jobs:
+  sync-and-translate:
+    name: Sync upstream & update zh-CN translations
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      should_build: ${{ steps.plan.outputs.should_build }}
+      app_version: ${{ steps.plan.outputs.app_version }}
+      target_sha: ${{ steps.plan.outputs.target_sha }}
+    steps:
+      - name: Checkout fork main
+        uses: actions/checkout@v5
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_PAT || secrets.GITHUB_TOKEN }}
+
+      - name: Sync from upstream C2Tech-sys/proxion
+        id: sync
+        if: ${{ inputs.skip_sync != true && github.event_name != 'push' }}
+        env:
+          HAS_SYNC_PAT: ${{ secrets.SYNC_PAT != '' }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote remove upstream 2>/dev/null || true
+          git remote add upstream https://github.com/C2Tech-sys/proxion.git
+          git fetch upstream main --tags
+
+          BEHIND=$(git rev-list --count HEAD..upstream/main)
+          echo "Upstream commits ahead of fork: ${BEHIND}"
+
+          if [ "${BEHIND}" -eq 0 ]; then
+            echo "upstream_changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Merge upstream/main into fork main
+          if ! git merge --no-edit upstream/main; then
+            echo "::error::Automatic merge with upstream/main hit a conflict. Please resolve manually."
+            git merge --abort || true
+            exit 1
+          fi
+
+          # Plain GITHUB_TOKEN cannot push commits modifying .github/workflows/*; preserve fork workflows unless SYNC_PAT is set
+          if [ "${HAS_SYNC_PAT}" != "true" ]; then
+            if git diff --name-only HEAD~1 HEAD | grep -q '^\.github/workflows/'; then
+              echo "Upstream touched .github/workflows/; preserving fork workflow files for GITHUB_TOKEN push compatibility."
+              git checkout HEAD~1 -- .github/workflows/
+              git commit --amend --no-edit
+            fi
+          fi
+
+          echo "upstream_changed=true" >> "$GITHUB_OUTPUT"
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Extract and auto-translate new UI strings
+        id: translate
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TRANSLATE_API_KEY: ${{ secrets.TRANSLATE_API_KEY }}
+          TRANSLATE_API_URL: ${{ secrets.TRANSLATE_API_URL }}
+          TRANSLATE_MODEL: ${{ secrets.TRANSLATE_MODEL }}
+        run: |
+          set -euo pipefail
+          node scripts/i18n/extract-strings.mjs
+          node scripts/i18n/auto-translate.mjs
+
+          if [ -n "$(git status --porcelain apps/web/src/i18n/)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add apps/web/src/i18n/
+            git commit -m "chore(i18n): update zh-CN translations"
+            echo "i18n_changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "i18n_changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Push synced / translated commits to fork main
+        if: ${{ steps.sync.outputs.upstream_changed == 'true' || steps.translate.outputs.i18n_changed == 'true' }}
+        run: |
+          set -euo pipefail
+          git push origin HEAD:main
+
+      - name: Decide build & emit metadata
+        id: plan
+        run: |
+          set -euo pipefail
+          APP_VERSION=$(node -p "require('./package.json').version")
+          TARGET_SHA=$(git rev-parse HEAD)
+          SHOULD_BUILD="false"
+
+          if [ "${{ github.event_name }}" = "push" ]; then
+            SHOULD_BUILD="true"
+          elif [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.force_build }}" != "false" ]; then
+            SHOULD_BUILD="true"
+          elif [ "${{ steps.sync.outputs.upstream_changed }}" = "true" ] || [ "${{ steps.translate.outputs.i18n_changed }}" = "true" ]; then
+            SHOULD_BUILD="true"
+          fi
+
+          echo "app_version=${APP_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "target_sha=${TARGET_SHA}" >> "$GITHUB_OUTPUT"
+          echo "should_build=${SHOULD_BUILD}" >> "$GITHUB_OUTPUT"
+          echo "Plan: version=${APP_VERSION} sha=${TARGET_SHA} should_build=${SHOULD_BUILD}"
+
+  build-and-push:
+    name: Verify, build & push zh-CN Docker image
+    needs: sync-and-translate
+    if: ${{ needs.sync-and-translate.outputs.should_build == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout target commit
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.sync-and-translate.outputs.target_sha }}
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Verify build, typecheck, and lint
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm build
+          pnpm typecheck
+          pnpm exec eslint . --max-warnings 0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute image tags
+        id: tags
+        run: |
+          OWNER_LOWER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          VER="${{ needs.sync-and-translate.outputs.app_version }}"
+          SHORT_SHA=$(echo "${{ needs.sync-and-translate.outputs.target_sha }}" | cut -c1-7)
+          IMAGE="ghcr.io/${OWNER_LOWER}/proxion"
+          {
+            echo "image=${IMAGE}"
+            echo "tags<<EOF"
+            echo "${IMAGE}:latest"
+            echo "${IMAGE}:${VER}-zh"
+            echo "${IMAGE}:sha-${SHORT_SHA}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build and push image (linux/amd64)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.tags.outputs.tags }}
+          build-args: |
+            PROXION_VERSION=${{ needs.sync-and-translate.outputs.app_version }}-zh
+          labels: |
+            org.opencontainers.image.title=Proxion (zh-CN)
+            org.opencontainers.image.description=Chinese-localized fork of Proxion for Proxmox VE
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.licenses=Apache-2.0
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

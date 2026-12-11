@@ -7,6 +7,7 @@ import { createQueryClient } from '@/api/queryClient';
 import { initUploadStore } from '@/store/uploadStore';
 import { routeTree } from './routeTree.gen';
 import './index.css';
+import './i18n/zhRuntime';
 
 // `basepath` mirrors vite.config.ts's `base` (import.meta.env.BASE_URL, e.g. '/' locally, or
 // '/proxion/' for the GitHub Pages demo build) so in-app navigation, history and the initial
